@@ -154,7 +154,7 @@ select.pill option{background:#111;color:var(--fg)}
     const type = TYPES[i];
     p.type_ = type; p.key = type.id;
     p.col = new THREE.Color(type.hue);
-    p.hov = S(); p.sel = S();
+    p.hov = S(); p.sel = S(); p.in = S();
     p.projects = PROJECTS.filter((pr) => pr.type === type.id).sort(byRecent);
     const slots = roomSlots(p), taken = [];
     p.shown = p.projects.slice(0, slots.length); p.archive = p.projects.slice(slots.length);
@@ -242,6 +242,7 @@ select.pill option{background:#111;color:var(--fg)}
   // Down goes up one level: project to room, room to the palace.
   function back() { if (isProject(view)) show(view.type, 0); else close(); }
   function show(v, dir = 0) {
+    if (v !== view) zoomGoal = 1;
     view = v;
     let html = '', top = '', hue = '#e9e6df';
     if (v === OVERVIEW) {
@@ -286,7 +287,7 @@ select.pill option{background:#111;color:var(--fg)}
     salaLab.classList.toggle('on', room === OVERVIEW);
   }
   function open(key) { if (key === room && view === key) return; show(key); }
-  function close() { setSheet(HALF()); view = null; room = null; hoverProject = null; panel.classList.remove('open'); P.pavs.forEach((p) => p.lab.classList.remove('on')); salaLab.classList.remove('on'); }
+  function close() { setSheet(HALF()); zoomGoal = 1; view = null; room = null; hoverProject = null; panel.classList.remove('open'); P.pavs.forEach((p) => p.lab.classList.remove('on')); salaLab.classList.remove('on'); }
   addEventListener('keydown', (e) => { if (e.key === 'Escape') back(); });
   // A drag turns the view a few degrees; on release it springs back.
   let BASE_AZ = 0.55, BASE_EL = 0.5;
@@ -379,6 +380,14 @@ select.pill option{background:#111;color:var(--fg)}
   addEventListener('resize', resize); resize();
 
   const hall = S(0), near = S(0);
+  let zoom = 1, zoomGoal = 1;
+  // Wheel and pinch zoom between 0.25x and 2.5x of the framed distance.
+  const setZoom = (z) => { zoomGoal = Math.min(2.5, Math.max(0.25, z)); };
+  canvas.addEventListener('wheel', (e) => { e.preventDefault(); setZoom(zoomGoal * Math.exp(e.deltaY * (e.deltaMode ? 0.05 : 0.0015))); }, { passive: false });
+  let pinch = null;
+  canvas.addEventListener('touchstart', (e) => { if (e.touches.length === 2) { const [a, b] = e.touches; pinch = { d: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY), z: zoomGoal }; down = null; } }, { passive: true });
+  canvas.addEventListener('touchmove', (e) => { if (pinch && e.touches.length === 2) { const [a, b] = e.touches; setZoom(pinch.z * pinch.d / Math.max(1, Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY))); } }, { passive: true });
+  canvas.addEventListener('touchend', (e) => { if (e.touches.length < 2) pinch = null; }, { passive: true });
 
   const tmp = new THREE.Vector3();
   let last = performance.now();
@@ -388,10 +397,14 @@ select.pill option{background:#111;color:var(--fg)}
     const hov = hoverLab || hoverHit;
     const t = Math.tan((cam.fov * Math.PI) / 360);
     const fitAll = Math.max((narrow ? 14.5 : 18.5) / (t * cam.aspect), 12.5 / t);
-    if (isProject(view)) { tgtGoal.copy(view.focus); spring(dist, narrow ? 8.5 : 7.5, dt, K * 0.6); }
-    else if (sel) { tgtGoal.set(sel.x, 2.2, 0.5); spring(dist, Math.max(sel.type === 'center' ? 22 : 18, 6.5 / (t * Math.min(cam.aspect, 1.4))), dt, K * 0.6); }
-    else if (room === OVERVIEW) { tgtGoal.set(0, 0.75, 1.2); spring(dist, Math.max(15, 6.2 / (t * Math.min(cam.aspect, 1.4))), dt, K * 0.6); }
-    else { tgtGoal.set(0, 3, 1); spring(dist, fitAll, dt, K * 0.6); }
+    let d0;
+    if (isProject(view)) { tgtGoal.copy(view.focus); d0 = narrow ? 8.5 : 7.5; }
+    else if (sel) { tgtGoal.set(sel.x, 2.2, 0.5); d0 = Math.max(sel.type === 'center' ? 22 : 18, 6.5 / (t * Math.min(cam.aspect, 1.4))); }
+    else if (room === OVERVIEW) { tgtGoal.set(0, 0.75, 1.2); d0 = Math.max(15, 6.2 / (t * Math.min(cam.aspect, 1.4))); }
+    else { tgtGoal.set(0, 3, 1); d0 = fitAll; }
+    // Zoom scales the distance around whatever is selected; the selection stays.
+    zoom = damp(zoom, zoomGoal, 8, dt);
+    spring(dist, d0 * zoom, dt, K * 0.6);
     tgt.x = damp(tgt.x, tgtGoal.x, 4, dt); tgt.y = damp(tgt.y, tgtGoal.y, 4, dt); tgt.z = damp(tgt.z, tgtGoal.z, 4, dt);
     spring(az, azGoal, dt, K * 0.8); spring(el, elGoal, dt, K * 0.8);
     const a = az.x, e = el.x, d = dist.x;
@@ -418,6 +431,12 @@ select.pill option{background:#111;color:var(--fg)}
       p.upper.position.y = up;
       p.roofLift.position.y = opened * 0.25 + up;
       const k = Math.min(1, Math.max(p.hov.x, p.sel.x));
+      // The palace shows its outside; a room's inside appears when it is selected, faintly on hover,
+      // or when the camera comes within about 19 units of it.
+      tmp.set(p.x, 2, 0);
+      const closeBy = smooth((19 - cam.position.distanceTo(tmp)) / 6);
+      spring(p.in, Math.max(p.sel.x, p.hov.x * 0.45, closeBy), dt, K);
+      const inside = Math.min(1, Math.max(0, p.in.x));
       const dim = !anySel || p.key === room ? 1 : room === OVERVIEW ? (p.type === 'center' ? 0.8 : 0.22) : 0.35;
       p.wallMat.color.copy(FG).lerp(p.col, k * 0.6);
       p.wallMat.opacity = (0.42 + 0.4 * k) * dim * wallK;
@@ -428,19 +447,19 @@ select.pill option{background:#111;color:var(--fg)}
       p.roofShellMat.color.copy(p.wallMat.color);
       p.roofShellMat.opacity = (0.3 - 0.18 * opened) * dim * shellK;
       p.roomLineMat.color.copy(p.col);
-      p.roomLineMat.opacity = (opened * 0.3 + 0.5 * k) * dim * (1 - 0.5 * near.x);
+      p.roomLineMat.opacity = (0.3 + 0.5 * k) * dim * (1 - 0.5 * near.x) * inside;
       p.roomFillMat.color.copy(p.col);
-      p.roomFillMat.opacity = (0.05 * k + 0.02 * opened) * shellK;
+      p.roomFillMat.opacity = (0.05 * k + 0.02 * opened) * shellK * inside;
       const focused = isProject(view) && view.p === p;
       for (const pr of p.projects) {
         const on = pr === hoverProject || pr === hoverObj || view === pr;
         const target = !visible(pr) ? 0.05 : on ? 1 : focused ? 0.25 : 0.4 + 0.3 * k;
         pr.hl = damp(pr.hl, target, 10, dt);
         pr.mat.color.copy(p.col);
-        pr.mat.opacity = pr.hl * dim * (OFFLINE.includes(pr.machine) ? 0.5 : 1);
+        pr.mat.opacity = pr.hl * dim * inside * (OFFLINE.includes(pr.machine) ? 0.5 : 1);
         if (pr.drawer) pr.drawer.position.z = damp(pr.drawer.position.z, pr.z0 + (view === pr ? 0.28 : on ? 0.08 : 0), 8, dt);
       }
-      if (p.cabMat) { p.cabMat.color.copy(p.col); p.cabMat.opacity = (0.25 + 0.4 * k) * dim; }
+      if (p.cabMat) { p.cabMat.color.copy(p.col); p.cabMat.opacity = (0.25 + 0.4 * k) * dim * inside; }
       if (!narrow) {
         tmp.set(p.x, p.h + 0.35 + (1 - opened) * ((p.dome || p.roof) + 0.2), 0);
         const [sx, sy] = toScreen(tmp, cam, W, H);
@@ -451,7 +470,9 @@ select.pill option{background:#111;color:var(--fg)}
     spring(sala.hov, hov === OVERVIEW ? 1 : 0, dt, K * 1.6);
     spring(sala.sel, room === OVERVIEW ? 1 : 0, dt, K);
     const ks = Math.min(1, Math.max(sala.hov.x, sala.sel.x));
-    P.salaMat.color.copy(FG); P.salaMat.opacity = (0.3 + 0.6 * ks) * (anySel && room !== OVERVIEW ? 0.5 : 1) * wallK;
+    tmp.set(0, 0.6, 1.5);
+    const salaIn = Math.max(sala.sel.x, sala.hov.x * 0.45, smooth((19 - cam.position.distanceTo(tmp)) / 6));
+    P.salaMat.color.copy(FG); P.salaMat.opacity = (0.3 + 0.6 * ks) * (anySel && room !== OVERVIEW ? 0.5 : 1) * wallK * salaIn;
     P.groundMat.color.copy(FG); P.groundMat.opacity = 0.16 * wallK;
     if (!narrow) {
       tmp.set(0, 0, 6.6);
